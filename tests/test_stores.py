@@ -1,6 +1,7 @@
 # Copyright (C) 2026 James Hickman
 # AGPL-3.0-or-later — see package header.
-"""InMemoryStore behavior (SPEC §4). PgStore is integration-tested separately."""
+"""InMemoryStore behavior (SPEC §4). PgStore — which nothing tested until
+2026-12-30, despite this line saying so — is in test_pgstore.py (needs Postgres)."""
 from provisioning_service.engine import ApplyRequest, ApplyResult
 from provisioning_service.stores import InMemoryStore, Store
 
