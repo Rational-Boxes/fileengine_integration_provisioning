@@ -151,3 +151,121 @@ All `xfail(strict=True, raises=<the exception the bug produces>)`.
 - Tokens with `exp` = 2**63 verify (never expire): an issuer-side policy question.
 - `GET /spaces` lists nothing without `external_id` (documented "later"), and
   `PATCH /spaces/{uid}` (re-apply) from SPEC §6.1 is not implemented — not tested here.
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+| bug | fix |
+|---|---|
+| 1 `prov_principals` not enforced | `api._principal_check` + `auth.IntegrationContext.principal_allowed`: every principal the tree's ACLs grant (after param substitution) must match a pattern (exact or trailing-`*` glob), on `POST /spaces` **and** `PATCH /spaces/{uid}/config`; `system_admin` is never grantable (SPEC §3.1). 403 `principal_not_allowed`. |
+| 2 `prov_roots` bypassed by omitting `parent_uid` | `api._scope_check`: the parent checked is `parent_uid or core.root_uid()` — SPEC §6.1 "defaults to the integration's scoped root (must be within prov_roots)". With `prov_roots` set and no `parent_uid`, the default root must itself be listed, else 403 `root_not_allowed`. |
+| 3 string scope was a substring test | `auth._named_scope_allows`: a single-string `prov_actions`/`prov_resources` is one exact name; a non-list/non-string claim admits nothing. |
+| 4 wrong-typed blueprint parts were a 500 | `blueprint._shape_errors` + list/str checks in `validate` (reported before anything assumes shapes); `api._listed_dicts` keeps the scope check from tripping first. 422 `invalid_blueprint`. |
+| 5 `mode` unvalidated | `ApplySpaceBody.mode: Literal["create","reconcile","enforce"]` → 422. |
+| 6 PgStore never maintained `ref_count` | `PgStore.persist` upserts each `result.resources` row into `provisioned_resource`, `+1` only when the space row was newly inserted (`xmax = 0`), as `InMemoryStore` does. |
+| 7 one failed statement poisoned PgStore | `PgStore._tx()`: every operation runs under one lock and commits, or rolls back on any error; a closed connection is reopened. |
+| 8 (gap) root not addressable by a node token | `blueprint.node_addresses` includes `.` and `/`, which the engine already registers for the root. |
+| 9 TypeError for a signed non-numeric `exp` | `jwt_verify.verify_bridge_token` maps `TypeError`/`ValueError` to `TokenError`. |
+| gap: NUL / lone surrogate strings → 500 | `api._StorableBody` refuses them anywhere in the body (422); app-level `RequestValidationError` handler (`app._safe_validation_errors`) drops the echoed `input` so a 422 can always render. |
+
+Tests: every strict xfail in `tests/test_fuzz_found_bugs.py` and `tests/test_pgstore.py`
+is now a normal passing test; the matching tolerances in `tests/test_fuzz.py` were
+removed (the token fuzz now includes `[1]`/`{"a":1}` exps, the reference fuzz includes
+`.`/`/`). New exact-boundary tests in `tests/test_hardening_units.py`. Mutants
+P25–P35 added for the fixes.
+
+**Results after the fixes.** Offline: 179 passed, 6 skipped (`test_pgstore.py`;
+the default `provisioning` database does not exist on the dev Postgres). Against
+the dev Postgres :5434 (now up) in a throwaway database `prov_fixverify_<hex>`
+created for this run and dropped after (no tenant schema left behind): **185
+passed, 0 skipped**. Fuzz at FUZZ_ITERATIONS=1000, seeds 20261230/7/8/9: green.
+Mutation harness (with that database): **35/35 killed**. No LDAP/Redis/core-backed
+suites exist in this repo (everything else is fakes).
+
+## Resolved by decision (2026-12-30)
+
+| item | decision | fix |
+|---|---|---|
+| absent/empty `prov_principals` claim (was: no ceiling beyond `system_admin`) | 3: an empty or missing claim means NO grants; an integration may grant only principals matching its claim | `src/provisioning_service/auth.py` `IntegrationContext.principal_allowed`: the "empty claim admits anything" branch is gone; only a listed string pattern (exact, `*`, or trailing-`*` glob) admits a principal, so no claim, `[]`, `""`, or a claim with no string pattern refuses every grant (403 `principal_not_allowed`, on `POST /spaces` and `PATCH /spaces/{uid}/config`). A tree with no ACL grants still applies with no claim. SPEC §3.1 and INTEGRATION_GUIDE §claims updated |
+
+Tests: the shared `tests/test_api.py::_tok` fixture now stamps
+`prov_principals: ["role:*"]` (every API test whose blueprint grants `role:${role}`
+had relied on the old default) and gains an `ABSENT` sentinel to leave a claim out;
+`test_hardening_units.py::test_an_absent_or_empty_prov_principals_claim_grants_nothing`
+(absent, `[]`, `[""]`, `[5]`, `""`), `::test_an_absent_prov_principals_claim_still_applies_a_tree_with_no_grants`,
+`::test_patch_config_with_an_absent_prov_principals_claim_grants_nothing`;
+`test_system_admin_is_never_grantable` now really runs its "absent" case (it used
+`{}`, which inherited the fixture's claims) and adds `[]`. Fuzz:
+`test_fuzz.py::test_fuzz_prov_principals_admits_only_listed_patterns` against an
+oracle. Mutants P36 (empty claim admits anything again) and P37 (a claim with no
+usable pattern becomes `*`).
+
+Results: offline 188 passed, 6 skipped (PgStore); against the dev Postgres :5434 in
+a throwaway database `prov_fixverify_<hex>` (created and dropped for the run):
+**194 passed, 0 skipped**. Fuzz at FUZZ_ITERATIONS=1000, seeds 20261230/7/8/9: 10
+passed each. Mutation harness (with that database): **37/37 killed**.
+
+## Decisions needed
+
+- Which other roles besides `system_admin` are reserved (e.g. `tenant_admin`,
+  `erasure_admins`)? SPEC names only `system_admin`; only that one is refused.
+
+## Still open
+
+- `ref_count` is never decremented (soft-deleting a space keeps its resources
+  "in use"; `force=true` is the way out) — same as `InMemoryStore`; SPEC does not say.
+- Unknown `parent_uid` / any core error during apply is still an unmapped 500 (needs a live core).
+- `schema_name`: the 63-byte truncation collision remains. The tenant name rule has
+  no length bound, so two names that share their first 56 characters still share a
+  schema. The `Acme-1`/`acme_1` collision is closed (decision 1, below). Also
+  unchanged, as listed above: `::ffff:` mapped IPv4 vs `aip`; `exp` = 2**63 tokens;
+  `GET /spaces` listing and `PATCH /spaces/{uid}`.
+- A NUL in any *query* parameter other than `?tenant=` still reaches psycopg as a 500
+  (it no longer poisons the connection). `?tenant=` is now a 422 (decision 1).
+
+## Deploy notes
+
+- **Decision 3 (2026-12-30): a token with no `prov_principals` claim, or an empty one,
+  can no longer grant any principal.** Every blueprint with an ACL grant is refused
+  403 `principal_not_allowed` until the issuer stamps the patterns the integration
+  needs (e.g. `["role:project:*"]`). Check the integration registry / token issuer
+  for every provisioning integration before deploying; trees without ACLs are unaffected.
+- `prov_principals` is now enforced: a token whose claim is set but does not cover
+  every principal its blueprints grant now gets 403 `principal_not_allowed` (also on
+  `PATCH .../config`). Any blueprint granting `role:system_admin` is refused.
+- A token with `prov_roots` set that omitted `parent_uid` used to create at the tenant
+  root; it now gets 403 `root_not_allowed` unless `root` is listed in `prov_roots`.
+- A single-string `prov_actions`/`prov_resources` claim is now an exact name.
+- `mode` other than create/reconcile/enforce is now 422.
+- Check the integration registry / token issuer's `prov_principals`, `prov_roots`,
+  `prov_actions`, `prov_resources` values before deploying. No env key changed.
+
+## Resolved by decision 1: the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+`. A case variant is lower-cased first, the value must be ASCII,
+and anything else fails closed and is never passed through. `schema.valid_tenant_name`
+is a verbatim copy of the doors' shared helper. Claim and principal logic (`auth.py`)
+was not touched.
+
+| where | change (file: one line) |
+|---|---|
+| body `tenant` of `POST /spaces`, `PATCH /spaces/{uid}/config`, `POST /resources` | `api.py`: a `field_validator` on each body. A tenant name is lower-cased, anything else is **422**, raised before the `prov_tenants` scope check, the LDAP OU check and any schema name. `T1` now meets a `["t1"]` scope, and `t1-other` can no longer meet a `t1*` glob |
+| `?tenant=` on `GET /spaces`, `GET /spaces/{uid}`, `GET /spaces/{uid}/config`, `DELETE /spaces/{uid}`, `DELETE /resources/{type}/{name}` | `api.tenant_query` dependency, declared after `require_integration`, so an unauthenticated call stays 401. Anything else is **422** `{"code": "invalid_tenant"}` |
+| `schema.schema_name` | refuses (`ValueError`) a value that is not a tenant name instead of slugifying it. This closes the `Acme-1`/`acme_1` shared-schema gap. Empty or `None` is still `tenant_default` |
+
+Tests: `tests/test_tenant_name_rule.py` (55). `test_schema.py` now asserts refusal.
+Two fuzz targets check against an independent oracle:
+`test_fuzz_schema_name_is_always_a_safe_identifier` and the new
+`test_fuzz_request_tenant_fields_follow_the_rule`. Mutants P38–P43 were added.
+
+Results: offline 252 passed, 6 skipped (PgStore). Against the dev Postgres :5434 in a
+throwaway database `fixverify_prov_<ts>`, created and dropped for each run: **258
+passed, 0 skipped**. Fuzz at `FUZZ_ITERATIONS=1000` on seeds 7 and 99: 11 passed
+each. Mutation harness: **43/43 killed**. P33–P35 (PgStore) gave no verdict without a
+database and were killed in a second run against a throwaway database.
+
+Deploy note: an integration that sends a tenant that is not a tenant name (upper
+case is fine, since it is lower-cased) now gets 422 instead of being provisioned into a
+slugified schema. Before deploying, check the tenant values the integrations send.
+Existing `tenant_<slug>` schemas created from such names are not migrated. No env key
+changes.

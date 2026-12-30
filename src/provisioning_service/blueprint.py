@@ -32,7 +32,7 @@ Reference tokens (§5.1):
   - ``${resource:<ref>}``   a tenant-scoped dependent resource declared in ``resources``
                             (§5.8) — resolved to the created object's id at apply time
 
-Node addressing: the root is addressed by its written ``name``; descendants by their
+Node addressing: the root is addressed by its written ``name`` (or ``.`` / ``/``); descendants by their
 name-path relative to the root (e.g. ``Approved``, ``Incoming/Rejected``). A node may
 also carry an explicit ``ref`` which becomes an additional address.
 """
@@ -109,6 +109,10 @@ def node_addresses(root: dict) -> set[str]:
     root_name = root.get("name", "")
     if root_name:
         addrs.add(root_name)
+    # The engine also registers the root as "." and "/": the only spelling of
+    # the root when its name is itself a param (``${node:${code}}`` cannot be
+    # written, the token ends at the first "}").
+    addrs.update((".", "/"))
     for rel, node, _depth in _walk(root, (), 0):
         if rel:  # a descendant (root has empty rel)
             addrs.add("/".join(rel))
@@ -129,6 +133,50 @@ def tree_stats(root: dict) -> tuple[int, int]:
 
 
 # --- validation -------------------------------------------------------------
+
+def _is_str_list(v) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _shape_errors(node: Any, where: str, depth: int, max_depth: int,
+                  errors: list[str]) -> None:
+    """Type errors in a node and its descendants. Everything after this pass
+    (walks, set membership, joins) assumes these shapes, so a wrong type is
+    reported here as an invalid blueprint rather than raising. Stops below
+    ``max_depth + 1`` so a pathological tree costs a bounded walk."""
+    if not isinstance(node, dict):
+        errors.append(f"node at {where}: must be an object")
+        return
+    if "name" in node and not isinstance(node["name"], str):
+        errors.append(f"node at {where}: name must be a string")
+        return
+    label = f"{where}/{node.get('name', '')}" if where != "root" else "root"
+    if node.get("ref") is not None and not isinstance(node["ref"], str):
+        errors.append(f"node {label!r}: ref must be a string")
+    if node.get("metadata") is not None and not isinstance(node["metadata"], dict):
+        errors.append(f"node {label!r}: metadata must be an object")
+    acls = node.get("acls")
+    if acls is not None:
+        if not isinstance(acls, list):
+            errors.append(f"node {label!r}: acls must be a list")
+        else:
+            for entry in acls:
+                if not isinstance(entry, dict):
+                    errors.append(f"node {label!r}: each acl must be an object")
+                    continue
+                if not isinstance(entry.get("principal", ""), str):
+                    errors.append(f"node {label!r}: acl principal must be a string")
+                for effect in ("allow", "deny"):
+                    if entry.get(effect) is not None and not _is_str_list(entry[effect]):
+                        errors.append(f"node {label!r}: acl {effect} must be a list of strings")
+    children = node.get("children")
+    if children is not None:
+        if not isinstance(children, list):
+            errors.append(f"node {label!r}: children must be a list")
+        elif depth <= max_depth:
+            for child in children:
+                _shape_errors(child, label, depth + 1, max_depth, errors)
+
 
 def validate(
     doc: dict,
@@ -154,10 +202,31 @@ def validate(
         if ptype not in PARAM_TYPES:
             errors.append(f"param {pname!r}: unknown/missing type {ptype!r}")
 
+    if doc.get("name") is not None and not isinstance(doc["name"], str):
+        errors.append("blueprint name must be a string")
+
     root = doc.get("root")
-    if not isinstance(root, dict) or not root.get("name"):
+    if not isinstance(root, dict) or not root.get("name") or not isinstance(root["name"], str):
         errors.append("root must be an object with a name")
         return errors  # nothing else resolves without a tree
+
+    shape: list[str] = []
+    _shape_errors(root, "root", 0, max(max_depth, 0), shape)
+    for key in ("actions", "resources"):
+        if doc.get(key) is not None and not isinstance(doc[key], list):
+            shape.append(f"{key} must be a list")
+    for a in doc.get("actions") if isinstance(doc.get("actions"), list) else []:
+        if isinstance(a, dict):
+            for k in ("ref", "type", "folder"):
+                if a.get(k) is not None and not isinstance(a[k], str):
+                    shape.append(f"action {k} must be a string")
+    for r in doc.get("resources") if isinstance(doc.get("resources"), list) else []:
+        if isinstance(r, dict):
+            for k in ("ref", "type", "name"):
+                if r.get(k) is not None and not isinstance(r[k], str):
+                    shape.append(f"resource {k} must be a string")
+    if shape:
+        return errors + shape   # the checks below assume these shapes
 
     count, depth = tree_stats(root)
     if count > max_nodes:
@@ -213,6 +282,19 @@ def validate(
             errors.append(f"${{{target}}} is not a declared param")
 
     return errors
+
+
+def granted_principals(doc: dict, values: dict) -> list[str]:
+    """Every principal the tree's ACLs would grant (or deny), after param
+    substitution — what ``prov_principals`` bounds (SPEC §3.1). ``doc`` must
+    already validate."""
+    out: list[str] = []
+    for _rel, node, _d in _walk(doc["root"], (), 0):
+        for entry in node.get("acls") or []:
+            principal = resolve_params(entry.get("principal", ""), values)
+            if principal not in out:
+                out.append(principal)
+    return out
 
 
 def validate_or_raise(doc: dict, **kw) -> None:

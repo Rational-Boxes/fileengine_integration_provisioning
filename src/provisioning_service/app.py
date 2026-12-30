@@ -10,6 +10,7 @@ import logging
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .auth import IntegrationContext
@@ -20,6 +21,28 @@ from .providers import Providers, default_providers
 log = logging.getLogger("provisioning_service")
 
 _MONITOR_PATHS = {"/healthz", "/readyz", "/poolz", "/metrics"}
+
+
+def _json_safe_text(value) -> str:
+    """Text that always encodes (a lone surrogate becomes its escape), bounded."""
+    text = value if isinstance(value, str) else repr(value)
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")[:200]
+
+
+def _safe_validation_errors(errors) -> list:
+    """FastAPI's 422 detail without the echoed ``input``: NaN/Infinity are not
+    JSON, a lone surrogate is not UTF-8 and deep nesting recurses, so echoing
+    them turned the 422 itself into a 500. ``ctx`` values become bounded text."""
+    out = []
+    for err in errors:
+        safe = {"type": _json_safe_text(err.get("type", "")),
+                "loc": [e if isinstance(e, int) else _json_safe_text(e)
+                        for e in err.get("loc", ())],
+                "msg": _json_safe_text(err.get("msg", ""))}
+        if isinstance(err.get("ctx"), dict):
+            safe["ctx"] = {_json_safe_text(k): _json_safe_text(v) for k, v in err["ctx"].items()}
+        out.append(safe)
+    return out
 
 
 def create_app(config: Optional[Config] = None,
@@ -33,6 +56,10 @@ def create_app(config: Optional[Config] = None,
     # Monitoring endpoints are unauthenticated → restrict to loopback / allow-ips
     # (monitoring-port-binding convention).
     allow = set(cfg.monitoring_allow_ips)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        return JSONResponse({"detail": _safe_validation_errors(exc.errors())}, status_code=422)
 
     @app.middleware("http")
     async def _guard_monitoring(request: Request, call_next):

@@ -55,14 +55,46 @@ class IntegrationContext:
         return False
 
     def action_allowed(self, machine_name: str) -> bool:
-        if self.prov_actions in ("*", None) or self.prov_actions == ["*"]:
-            return True
-        return machine_name in self.prov_actions
+        return _named_scope_allows(self.prov_actions, machine_name)
 
     def resource_allowed(self, rtype: str) -> bool:
-        if self.prov_resources in ("*", None) or self.prov_resources == ["*"]:
-            return True
-        return rtype in self.prov_resources
+        return _named_scope_allows(self.prov_resources, rtype)
+
+    def principal_allowed(self, principal: str) -> bool:
+        """SPEC §3.1 ``prov_principals``: the role/claim patterns this
+        integration may grant (exact, or a trailing-``*`` prefix glob), never
+        ``system_admin``. An absent or empty claim admits NO grant
+        (decision 3, 2026-12-30): an integration may grant only principals
+        its claim names."""
+        if not isinstance(principal, str) or _is_reserved_principal(principal):
+            return False
+        pats = [p for p in self.prov_principals if isinstance(p, str)]
+        for p in pats:
+            if p == "*" or p == principal or (p.endswith("*") and principal.startswith(p[:-1])):
+                return True
+        return False
+
+
+# SPEC §3.1: an integration may never grant system_admin, whatever its scope.
+_RESERVED_ROLES = {"system_admin"}
+
+
+def _is_reserved_principal(principal: str) -> bool:
+    name = principal.split(":", 1)[1] if principal.startswith("role:") else principal
+    return name.strip().lower() in _RESERVED_ROLES
+
+
+def _named_scope_allows(scope: Any, name: Any) -> bool:
+    """``"*"``/absent admits anything; otherwise an EXACT name match. A single
+    string claim is one name — never a substring test (``"move_review"`` does
+    not admit ``"review"``)."""
+    if scope in ("*", None) or scope == ["*"]:
+        return True
+    if isinstance(scope, str):
+        return name == scope
+    if isinstance(scope, (list, tuple)):
+        return isinstance(name, str) and name in scope
+    return False
 
 
 def context_from_claims(claims: dict[str, Any]) -> IntegrationContext:

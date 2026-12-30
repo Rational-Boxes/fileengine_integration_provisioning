@@ -5,9 +5,8 @@
 Each target checks a PROPERTY against an independent oracle. Out-of-range
 inputs (negatives, zero, max+1, 2**63/2**64, NaN, empty, 100k chars, NUL,
 invalid UTF-8, traversal, wrong types, deep nesting, homoglyphs) are mixed into
-every target. FUZZ_ITERATIONS / FUZZ_SEED: see _fuzz.py. Known product bugs are
-pinned as strict xfails in test_fuzz_found_bugs.py; a tolerance here names the
-test that pins it.
+every target. FUZZ_ITERATIONS / FUZZ_SEED: see _fuzz.py. The product bugs these
+found are fixed and kept as regression tests in test_fuzz_found_bugs.py.
 """
 import ipaddress
 import json
@@ -86,9 +85,9 @@ def test_fuzz_validate_reports_every_dangling_reference():
     r = F.rng("validate_refs")
     for i in range(F.iterations()):
         doc = _doc()
-        # NOT "${code}" (the root's written name): ${node:${code}} cannot be
-        # written at all — KNOWN GAP, test_fuzz_found_bugs.test_the_root_can_be_referenced_by_a_node_token
-        good_nodes = ["Incoming", "Approved"]
+        # The root by "." / "/" (${node:${code}} cannot be written; see
+        # test_fuzz_found_bugs.test_the_root_can_be_referenced_by_a_node_token).
+        good_nodes = ["Incoming", "Approved", ".", "/"]
         targets = []
         for _ in range(r.randint(1, 4)):
             kind = r.choice(["node", "resource", "param"])
@@ -225,11 +224,10 @@ def test_fuzz_token_verify_refuses_with_tokenerror_only():
     r = F.rng("verify_token")
     for i in range(F.iterations()):
         claims = {"sub": "acme"}
-        # [1] / {"a": 1} are left out: PyJWT raises TypeError for them, which
-        # escapes verify_bridge_token — KNOWN BUG,
-        # test_fuzz_found_bugs.test_a_signed_token_with_a_non_numeric_exp_is_a_tokenerror
+        # [1] / {"a": 1}: PyJWT's TypeError used to escape (fixed; see
+        # test_fuzz_found_bugs.test_a_signed_token_with_a_non_numeric_exp_is_a_tokenerror).
         exp = r.choice([int(time.time()) + 300, int(time.time()) - 1, 0, -1, 2**31, 2**63, "soon",
-                        None, 1.5, float("nan"), ""])
+                        None, 1.5, float("nan"), "", [1], {"a": 1}])
         if exp is not None:
             claims["exp"] = exp
         secret = r.choice([SECRET, SECRET + "x", "short", SECRET.upper()])
@@ -281,15 +279,89 @@ def test_fuzz_tenant_and_action_scopes():
             assert not ctx.resource_allowed("classifier_set")
 
 
+def _oracle_principal(claim, principal):
+    """Decision 3: only a listed pattern (exact, ``*``, or trailing-``*`` glob)
+    admits a principal; an absent/empty claim admits none; system_admin never."""
+    if not isinstance(principal, str):
+        return False
+    name = principal.split(":", 1)[1] if principal.startswith("role:") else principal
+    if name.strip().lower() == "system_admin":
+        return False
+    pats = claim if isinstance(claim, list) else ([] if claim is None else [claim])
+    return any(isinstance(p, str) and (p == "*" or p == principal
+                                       or (p.endswith("*") and principal.startswith(p[:-1])))
+               for p in pats)
+
+
+def test_fuzz_prov_principals_admits_only_listed_patterns():
+    r = F.rng("prov_principals")
+    principals = ["role:eng", "role:project:x", "role:project", "role:finance", "role:system_admin",
+                  "role: SYSTEM_ADMIN ", "system_admin", "user:bob", "", "*", "role:", "rоle:eng",
+                  "role:eng\x00", "a" * 1000, None, 5]
+    for i in range(F.iterations()):
+        claim = r.choice([None, [], "", [""], [None], [5], "role:*",
+                          r.sample(["*", "role:*", "role:project:*", "role:eng", "user:*", "",
+                                    "role:project", "*x", "role:eng "], r.randint(0, 3))])
+        claims = {"sub": "i"} if claim is None else {"sub": "i", "prov_principals": claim}
+        ctx = auth.context_from_claims(claims)
+        for principal in principals + [F.hostile_string(r)[:40]]:
+            assert ctx.principal_allowed(principal) == _oracle_principal(claim, principal), \
+                F.where(i, (claim, principal))
+        if claim is None or claim in ([], [None], [5]):
+            assert not any(ctx.principal_allowed(p) for p in principals), F.where(i, claim)
+
+
 # --- schema naming -------------------------------------------------------------
 
 def test_fuzz_schema_name_is_always_a_safe_identifier():
     r = F.rng("schema_name")
     for i in range(F.iterations()):
-        tenant = r.choice([F.hostile_string(r), "", None, "Acme", "a\"; DROP SCHEMA x; --"])
+        tenant = r.choice([F.hostile_string(r), "", None, "Acme", "a\"; DROP SCHEMA x; --",
+                           "Acme-1", "acme_1", "\u212acme", "a" * 5000, "acme\n"])
+        if tenant not in (None, "") and not _tenant_name_oracle(tenant):
+            # decision 1: refused, never slugified onto another tenant's schema
+            with pytest.raises(ValueError):
+                schema.schema_name(tenant)
+            continue
         name = schema.schema_name(tenant)
         assert re.fullmatch(r"tenant_[a-z0-9_]+", name), F.where(i, tenant)
+        assert name == "tenant_" + ((tenant or "default").lower()), F.where(i, tenant)
         assert '"' not in schema.tenant_ddl(tenant or "").split('"', 2)[1], F.where(i, tenant)
+
+
+def _tenant_name_oracle(v) -> bool:
+    """Decision 1, written independently of schema.valid_tenant_name."""
+    return (isinstance(v, str) and v.isascii() and len(v) > 0
+            and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in v.lower()))
+
+
+def test_fuzz_request_tenant_fields_follow_the_rule():
+    """Every body ``tenant`` and ``tenant`` query parameter: a tenant name is
+    accepted lower-cased, anything else is a 422, never passed on."""
+    from fastapi import HTTPException
+
+    from provisioning_service import api
+    r = F.rng("request_tenant")
+    alphabet = "abcXYZ019_-.,= +\\\x00\n\té\u212a\u0130аK*"
+    for i in range(F.iterations()):
+        k = r.randrange(3)
+        v = ("".join(r.choice(alphabet) for _ in range(r.randint(0, 12))) if k == 0
+             else F.hostile_string(r) if k == 1
+             else r.choice([None, 1, ["acme"], {"a": 1}, b"acme", "ACME", "Acme-1", "x" * 5000]))
+        ctx = F.where(i, v)
+        ok = _tenant_name_oracle(v)
+        try:
+            got = api.ResourceBody(tenant=v, type="t", name="n").tenant
+        except ValueError:                      # pydantic ValidationError is one
+            got = None
+        assert got == (v.lower() if ok else None), ctx
+        if isinstance(v, str):
+            try:
+                got = api.tenant_query(v)
+            except HTTPException as e:
+                assert e.status_code == 422, ctx
+                got = None
+            assert got == (v.lower() if ok else None), ctx
 
 
 # --- the apply route: random bodies ---------------------------------------------
@@ -337,10 +409,6 @@ def test_fuzz_apply_space_bodies_never_500():
         resp = client.post("/v1/provisioning/spaces", content=json.dumps(body),
                            headers={**_tok(), "Content-Type": "application/json"})
         case = (broke, {k: (str(v)[:60]) for k, v in body.items() if k != "blueprint"})
-        if resp.status_code == 500:
-            # KNOWN BUG: test_fuzz_found_bugs.test_a_wrong_typed_blueprint_is_a_422_not_a_500
-            assert broke is not None or _unrenderable(body), F.where(i, case)
-            continue
         assert resp.status_code in (200, 403, 409, 422), F.where(i, (case, resp.status_code, resp.text[:200]))
         if resp.status_code == 200:
             ok += 1

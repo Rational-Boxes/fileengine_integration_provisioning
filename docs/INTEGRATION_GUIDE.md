@@ -71,7 +71,7 @@ Your **scope** is carried in the same token and enforced on every call:
 | `prov_tenants` | tenants you may provision (globs, e.g. `["*"]` or `["acme-*"]`) | every request |
 | `prov_namespace` | your namespace for tenant-scoped resources (isolates your configs) | resource apply |
 | `prov_roots` | folder uids you may root spaces under (empty = the integration's root) | `parent_uid` |
-| `prov_principals` | principals you may grant in ACLs | ACL grants |
+| `prov_principals` | principals you may grant in ACLs (exact or trailing-`*` glob; never `system_admin`; absent/empty = you may grant none) | ACL grants |
 | `prov_actions` | folder-action machine names you may bind (`"*"` or a list) | each `action.type` |
 | `prov_resources` | resource types you may create (`"*"` or a list) | each `resource.type` |
 | `aip` | caller IPs bound to the token (optional; source-IP defense-in-depth) | when `PROV_ENFORCE_AIP` |

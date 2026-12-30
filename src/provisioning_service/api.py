@@ -5,10 +5,10 @@ inline blueprint via the engine, persists the result, and returns the report."""
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import audit as au
 from . import blueprint as bp
@@ -17,32 +17,108 @@ from .auth import IntegrationContext
 from .config import Config
 from .deps import get_config, request_client_ip, require_integration
 from .engine import ApplyRequest, Engine
+from .schema import valid_tenant_name
 
 router = APIRouter(prefix="/v1/provisioning", tags=["provisioning"])
 
 
-class ApplySpaceBody(BaseModel):
+def _storable_strings(data: Any) -> Any:
+    """Refuse (422) any string, key or value, that Postgres cannot store or the
+    response cannot render: a lone surrogate (not UTF-8) or a NUL. Without this
+    they reached psycopg / the JSON encoder and came back as a 500."""
+    stack = [data]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+        elif isinstance(v, str):
+            if "\x00" in v:
+                raise ValueError("strings may not contain NUL")
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("strings must be valid Unicode (no lone surrogates)") from None
+    return data
+
+
+def _tenant_name(value: Any) -> str:
+    """A body ``tenant`` under the tenant-name rule: ``[a-z0-9_]+``, a case
+    variant lower-cased. Anything else is a 422, never passed on to the scope
+    check, the LDAP OU check or a schema name."""
+    name = valid_tenant_name(value)
+    if not name:
+        raise ValueError("tenant must be a tenant name: [a-z0-9_]+")
+    return name
+
+
+def tenant_query(tenant: str) -> str:
+    """The ``tenant`` query parameter under the same rule (422 otherwise)."""
+    name = valid_tenant_name(tenant)
+    if not name:
+        raise HTTPException(422, {"code": "invalid_tenant"})
+    return name
+
+
+class _StorableBody(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _check_strings(cls, data: Any) -> Any:
+        return _storable_strings(data)
+
+
+class ApplySpaceBody(_StorableBody):
     tenant: str
     external_id: str
     version: str = ""
     blueprint: dict
     params: dict = Field(default_factory=dict)
     parent_uid: Optional[str] = None
-    mode: str = "reconcile"          # create | reconcile | enforce
+    mode: Literal["create", "reconcile", "enforce"] = "reconcile"
     dry_run: bool = False
 
+    @field_validator("tenant", mode="before")
+    @classmethod
+    def _tenant_rule(cls, v: Any) -> str:
+        return _tenant_name(v)
 
-def _scope_check(ctx: IntegrationContext, body: ApplySpaceBody) -> None:
+
+def _listed_dicts(value) -> list:
+    """The object entries of a blueprint list part; anything mistyped is left
+    to blueprint.validate to report as a 422."""
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _scope_check(ctx: IntegrationContext, body: ApplySpaceBody, default_root: str) -> None:
     if not ctx.tenant_allowed(body.tenant):
         raise HTTPException(403, {"code": "tenant_not_allowed", "tenant": body.tenant})
-    if ctx.prov_roots and body.parent_uid and body.parent_uid not in ctx.prov_roots:
-        raise HTTPException(403, {"code": "root_not_allowed", "parent_uid": body.parent_uid})
-    for a in body.blueprint.get("actions") or []:
+    # SPEC §6.1: parent_uid defaults to the integration's scoped root, which
+    # must itself be within prov_roots — omitting it is not a way around them.
+    parent = body.parent_uid or default_root
+    if ctx.prov_roots and parent not in ctx.prov_roots:
+        raise HTTPException(403, {"code": "root_not_allowed", "parent_uid": parent})
+    for a in _listed_dicts(body.blueprint.get("actions")):
         if not ctx.action_allowed(a.get("type", "")):
             raise HTTPException(403, {"code": "action_not_allowed", "type": a.get("type")})
-    for r in body.blueprint.get("resources") or []:
+    for r in _listed_dicts(body.blueprint.get("resources")):
         if not ctx.resource_allowed(r.get("type", "")):
             raise HTTPException(403, {"code": "resource_not_allowed", "type": r.get("type")})
+
+
+def _principal_check(ctx: IntegrationContext, blueprint: dict, params: dict,
+                     cfg: Config) -> None:
+    """SPEC §3.1/§5.5: every principal the tree grants must be within
+    prov_principals (and never system_admin). Raises 422 for an invalid
+    blueprint (the checks need its shape) and 403 for an out-of-scope grant."""
+    errs = bp.validate(blueprint, max_nodes=cfg.max_tree_nodes, max_depth=cfg.max_tree_depth)
+    if errs:
+        raise HTTPException(422, {"code": "invalid_blueprint", "errors": errs})
+    for principal in bp.granted_principals(blueprint, bp.with_defaults(blueprint, params)):
+        if not ctx.principal_allowed(principal):
+            raise HTTPException(403, {"code": "principal_not_allowed",
+                                      "principal": principal if isinstance(principal, str) else None})
 
 
 @router.post("/spaces")
@@ -61,8 +137,10 @@ def apply_space(
                              outcome=detail.get("code"), source_ip=src_ip)
         raise HTTPException(status, detail)
 
+    core = providers.make_core(ctx.integration_id, body.tenant)
     try:
-        _scope_check(ctx, body)
+        _scope_check(ctx, body, core.root_uid())
+        _principal_check(ctx, body.blueprint, body.params, cfg)
     except HTTPException as e:
         _reject(e.status_code, e.detail)
 
@@ -78,8 +156,7 @@ def apply_space(
         _reject(409, {"code": "already_exists", "external_id": body.external_id})
 
     engine = Engine(
-        providers.make_core(ctx.integration_id, body.tenant),
-        providers.resources, providers.actions,
+        core, providers.resources, providers.actions,
         max_nodes=cfg.max_tree_nodes, max_depth=cfg.max_tree_depth)
     req = ApplyRequest(
         tenant=body.tenant, external_id=body.external_id, version=body.version,
@@ -106,9 +183,9 @@ def apply_space(
 
 @router.get("/spaces")
 def list_spaces(
-    tenant: str,
     request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
     external_id: Optional[str] = None,
 ) -> dict[str, Any]:
     if not ctx.tenant_allowed(tenant):
@@ -123,8 +200,9 @@ def list_spaces(
 
 @router.get("/spaces/{space_uid}")
 def inspect_space(
-    space_uid: str, tenant: str, request: Request,
+    space_uid: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
 ) -> dict[str, Any]:
     if not ctx.tenant_allowed(tenant):
         raise HTTPException(403, {"code": "tenant_not_allowed"})
@@ -136,8 +214,9 @@ def inspect_space(
 
 @router.get("/spaces/{space_uid}/config")
 def get_space_config(
-    space_uid: str, tenant: str, request: Request,
+    space_uid: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
 ) -> dict[str, Any]:
     """§6.3: the space's resolved automation config (bindings + params, secrets redacted)."""
     if not ctx.tenant_allowed(tenant):
@@ -148,9 +227,14 @@ def get_space_config(
     return sc.resolved_config(rec, rec.get("blueprint") or {})
 
 
-class ConfigPatchBody(BaseModel):
+class ConfigPatchBody(_StorableBody):
     tenant: str
     params: dict = Field(default_factory=dict)
+
+    @field_validator("tenant", mode="before")
+    @classmethod
+    def _tenant_rule(cls, v: Any) -> str:
+        return _tenant_name(v)
 
 
 @router.patch("/spaces/{space_uid}/config")
@@ -173,11 +257,13 @@ def patch_space_config(
     if not blueprint:
         raise HTTPException(409, {"code": "no_blueprint", "detail": "space has no stored blueprint to re-render"})
     # Action scope still applies to the re-render.
-    for a in blueprint.get("actions") or []:
+    for a in _listed_dicts(blueprint.get("actions")):
         if not ctx.action_allowed(a.get("type", "")):
             raise HTTPException(403, {"code": "action_not_allowed", "type": a.get("type")})
 
     merged = sc.merge_params(rec.get("params"), body.params)
+    # ...and so does the principal ceiling: a param change can re-point a grant.
+    _principal_check(ctx, blueprint, merged, cfg)
     engine = Engine(
         providers.make_core(ctx.integration_id, body.tenant),
         providers.resources, providers.actions,
@@ -206,8 +292,9 @@ def patch_space_config(
 
 @router.delete("/spaces/{space_uid}")
 def delete_space(
-    space_uid: str, tenant: str, request: Request,
+    space_uid: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
     cfg: Config = Depends(get_config),
 ) -> dict[str, Any]:
     if not cfg.allow_space_delete:
@@ -224,11 +311,16 @@ def delete_space(
     return {"status": "deleted", "space_uid": space_uid}
 
 
-class ResourceBody(BaseModel):
+class ResourceBody(_StorableBody):
     tenant: str
     type: str
     name: str
     body: dict = Field(default_factory=dict)
+
+    @field_validator("tenant", mode="before")
+    @classmethod
+    def _tenant_rule(cls, v: Any) -> str:
+        return _tenant_name(v)
 
 
 @router.post("/resources")
@@ -256,8 +348,9 @@ def apply_resource(
 
 @router.delete("/resources/{rtype}/{name}")
 def delete_resource(
-    rtype: str, name: str, tenant: str, request: Request,
+    rtype: str, name: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
     force: bool = False,
 ) -> dict[str, Any]:
     if not ctx.tenant_allowed(tenant):
