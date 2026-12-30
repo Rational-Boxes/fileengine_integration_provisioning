@@ -8,7 +8,7 @@ import dataclasses
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import audit as au
 from . import blueprint as bp
@@ -17,6 +17,7 @@ from .auth import IntegrationContext
 from .config import Config
 from .deps import get_config, request_client_ip, require_integration
 from .engine import ApplyRequest, Engine
+from .schema import valid_tenant_name
 
 router = APIRouter(prefix="/v1/provisioning", tags=["provisioning"])
 
@@ -43,6 +44,24 @@ def _storable_strings(data: Any) -> Any:
     return data
 
 
+def _tenant_name(value: Any) -> str:
+    """A body ``tenant`` under the tenant-name rule: ``[a-z0-9_]+``, a case
+    variant lower-cased. Anything else is a 422, never passed on to the scope
+    check, the LDAP OU check or a schema name."""
+    name = valid_tenant_name(value)
+    if not name:
+        raise ValueError("tenant must be a tenant name: [a-z0-9_]+")
+    return name
+
+
+def tenant_query(tenant: str) -> str:
+    """The ``tenant`` query parameter under the same rule (422 otherwise)."""
+    name = valid_tenant_name(tenant)
+    if not name:
+        raise HTTPException(422, {"code": "invalid_tenant"})
+    return name
+
+
 class _StorableBody(BaseModel):
     @model_validator(mode="before")
     @classmethod
@@ -59,6 +78,11 @@ class ApplySpaceBody(_StorableBody):
     parent_uid: Optional[str] = None
     mode: Literal["create", "reconcile", "enforce"] = "reconcile"
     dry_run: bool = False
+
+    @field_validator("tenant", mode="before")
+    @classmethod
+    def _tenant_rule(cls, v: Any) -> str:
+        return _tenant_name(v)
 
 
 def _listed_dicts(value) -> list:
@@ -159,9 +183,9 @@ def apply_space(
 
 @router.get("/spaces")
 def list_spaces(
-    tenant: str,
     request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
     external_id: Optional[str] = None,
 ) -> dict[str, Any]:
     if not ctx.tenant_allowed(tenant):
@@ -176,8 +200,9 @@ def list_spaces(
 
 @router.get("/spaces/{space_uid}")
 def inspect_space(
-    space_uid: str, tenant: str, request: Request,
+    space_uid: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
 ) -> dict[str, Any]:
     if not ctx.tenant_allowed(tenant):
         raise HTTPException(403, {"code": "tenant_not_allowed"})
@@ -189,8 +214,9 @@ def inspect_space(
 
 @router.get("/spaces/{space_uid}/config")
 def get_space_config(
-    space_uid: str, tenant: str, request: Request,
+    space_uid: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
 ) -> dict[str, Any]:
     """§6.3: the space's resolved automation config (bindings + params, secrets redacted)."""
     if not ctx.tenant_allowed(tenant):
@@ -204,6 +230,11 @@ def get_space_config(
 class ConfigPatchBody(_StorableBody):
     tenant: str
     params: dict = Field(default_factory=dict)
+
+    @field_validator("tenant", mode="before")
+    @classmethod
+    def _tenant_rule(cls, v: Any) -> str:
+        return _tenant_name(v)
 
 
 @router.patch("/spaces/{space_uid}/config")
@@ -261,8 +292,9 @@ def patch_space_config(
 
 @router.delete("/spaces/{space_uid}")
 def delete_space(
-    space_uid: str, tenant: str, request: Request,
+    space_uid: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
     cfg: Config = Depends(get_config),
 ) -> dict[str, Any]:
     if not cfg.allow_space_delete:
@@ -284,6 +316,11 @@ class ResourceBody(_StorableBody):
     type: str
     name: str
     body: dict = Field(default_factory=dict)
+
+    @field_validator("tenant", mode="before")
+    @classmethod
+    def _tenant_rule(cls, v: Any) -> str:
+        return _tenant_name(v)
 
 
 @router.post("/resources")
@@ -311,8 +348,9 @@ def apply_resource(
 
 @router.delete("/resources/{rtype}/{name}")
 def delete_resource(
-    rtype: str, name: str, tenant: str, request: Request,
+    rtype: str, name: str, request: Request,
     ctx: IntegrationContext = Depends(require_integration),
+    tenant: str = Depends(tenant_query),
     force: bool = False,
 ) -> dict[str, Any]:
     if not ctx.tenant_allowed(tenant):

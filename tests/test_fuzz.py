@@ -316,10 +316,52 @@ def test_fuzz_prov_principals_admits_only_listed_patterns():
 def test_fuzz_schema_name_is_always_a_safe_identifier():
     r = F.rng("schema_name")
     for i in range(F.iterations()):
-        tenant = r.choice([F.hostile_string(r), "", None, "Acme", "a\"; DROP SCHEMA x; --"])
+        tenant = r.choice([F.hostile_string(r), "", None, "Acme", "a\"; DROP SCHEMA x; --",
+                           "Acme-1", "acme_1", "\u212acme", "a" * 5000, "acme\n"])
+        if tenant not in (None, "") and not _tenant_name_oracle(tenant):
+            # decision 1: refused, never slugified onto another tenant's schema
+            with pytest.raises(ValueError):
+                schema.schema_name(tenant)
+            continue
         name = schema.schema_name(tenant)
         assert re.fullmatch(r"tenant_[a-z0-9_]+", name), F.where(i, tenant)
+        assert name == "tenant_" + ((tenant or "default").lower()), F.where(i, tenant)
         assert '"' not in schema.tenant_ddl(tenant or "").split('"', 2)[1], F.where(i, tenant)
+
+
+def _tenant_name_oracle(v) -> bool:
+    """Decision 1, written independently of schema.valid_tenant_name."""
+    return (isinstance(v, str) and v.isascii() and len(v) > 0
+            and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in v.lower()))
+
+
+def test_fuzz_request_tenant_fields_follow_the_rule():
+    """Every body ``tenant`` and ``tenant`` query parameter: a tenant name is
+    accepted lower-cased, anything else is a 422, never passed on."""
+    from fastapi import HTTPException
+
+    from provisioning_service import api
+    r = F.rng("request_tenant")
+    alphabet = "abcXYZ019_-.,= +\\\x00\n\té\u212a\u0130аK*"
+    for i in range(F.iterations()):
+        k = r.randrange(3)
+        v = ("".join(r.choice(alphabet) for _ in range(r.randint(0, 12))) if k == 0
+             else F.hostile_string(r) if k == 1
+             else r.choice([None, 1, ["acme"], {"a": 1}, b"acme", "ACME", "Acme-1", "x" * 5000]))
+        ctx = F.where(i, v)
+        ok = _tenant_name_oracle(v)
+        try:
+            got = api.ResourceBody(tenant=v, type="t", name="n").tenant
+        except ValueError:                      # pydantic ValidationError is one
+            got = None
+        assert got == (v.lower() if ok else None), ctx
+        if isinstance(v, str):
+            try:
+                got = api.tenant_query(v)
+            except HTTPException as e:
+                assert e.status_code == 422, ctx
+                got = None
+            assert got == (v.lower() if ok else None), ctx
 
 
 # --- the apply route: random bodies ---------------------------------------------

@@ -12,6 +12,8 @@ NU = "src/provisioning_service/netutil.py"
 BP = "src/provisioning_service/blueprint.py"
 API = "src/provisioning_service/api.py"
 EN = "src/provisioning_service/engine.py"
+SC = "src/provisioning_service/schema.py"
+TN = "tests/test_tenant_name_rule.py"
 
 CASES = [
     # (Dropping this branch entirely is an EQUIVALENT mutant: "*" then matches
@@ -156,4 +158,29 @@ CASES = [
          replace="        pats = [p for p in self.prov_principals if isinstance(p, str)] or [\"*\"]\n",
          tests=[T + "test_hardening_units.py",
                 T + "test_fuzz.py::test_fuzz_prov_principals_admits_only_listed_patterns"]),
+    # --- decision 1 (2026-12-30): the tenant name rule on request tenants ---
+    dict(id="P38", file=SC, why="tenant name rule accepts a valid prefix (match, not fullmatch)",
+         find='return name if TENANT_NAME.fullmatch(name) else ""',
+         replace='return name if TENANT_NAME.match(name) else ""',
+         tests=[TN, T + "test_schema.py", T + "test_fuzz.py::test_fuzz_request_tenant_fields_follow_the_rule"]),
+    dict(id="P39", file=SC, why="non-ASCII tenant folded onto ASCII (KELVIN SIGN -> k)",
+         find="if not isinstance(value, str) or not value.isascii():",
+         replace="if not isinstance(value, str):",
+         tests=[TN, T + "test_schema.py", T + "test_fuzz.py::test_fuzz_request_tenant_fields_follow_the_rule"]),
+    dict(id="P40", file=SC, why="schema_name slugifies again (Acme-1 and acme_1 share a schema)",
+         find="    if not name:\n        raise ValueError(f\"not a tenant name",
+         replace="    if not name:\n        return 'tenant_' + re.sub(r'[^a-z0-9_]+', '_', str(tenant).lower())\n        raise ValueError(f\"not a tenant name",
+         tests=[TN, T + "test_schema.py", T + "test_fuzz.py::test_fuzz_schema_name_is_always_a_safe_identifier"]),
+    dict(id="P41", file=API, why="body tenant passed through unchecked",
+         find="    if not name:\n        raise ValueError(\"tenant must be a tenant name",
+         replace="    if False:\n        raise ValueError(\"tenant must be a tenant name",
+         tests=[TN, T + "test_fuzz.py::test_fuzz_request_tenant_fields_follow_the_rule"]),
+    dict(id="P42", file=API, why="tenant query parameter passed through unchecked",
+         find="    if not name:\n        raise HTTPException(422, {\"code\": \"invalid_tenant\"})",
+         replace="    if False:\n        raise HTTPException(422, {\"code\": \"invalid_tenant\"})",
+         tests=[TN, T + "test_fuzz.py::test_fuzz_request_tenant_fields_follow_the_rule"]),
+    dict(id="P43", file=API, why="body tenant case variant not lower-cased (scope check misses)",
+         find="        raise ValueError(\"tenant must be a tenant name: [a-z0-9_]+\")\n    return name",
+         replace="        raise ValueError(\"tenant must be a tenant name: [a-z0-9_]+\")\n    return value",
+         tests=[TN]),
 ]

@@ -4,10 +4,23 @@
 from provisioning_service import schema
 
 
-def test_schema_name_slugified():
+import pytest
+
+
+def test_schema_name_of_a_tenant_name():
     assert schema.schema_name("default") == "tenant_default"
-    assert schema.schema_name("Acme Corp!") == "tenant_acme_corp_"
+    assert schema.schema_name("ACME_1") == "tenant_acme_1"      # case variant lower-cased
     assert schema.schema_name("") == "tenant_default"
+    assert schema.schema_name(None) == "tenant_default"
+
+
+@pytest.mark.parametrize("bad", ["Acme Corp!", "Acme-1", "acme.1", "acme\n", " acme", "é",
+                                 "\u212acme", 'a"; DROP SCHEMA x; --'])
+def test_schema_name_refuses_what_is_not_a_tenant_name(bad):
+    """Decision 1 (2026-12-30). It used to slugify, so `Acme-1` and `acme_1`
+    (and `Acme Corp!` / `acme corp?`) shared one schema."""
+    with pytest.raises(ValueError):
+        schema.schema_name(bad)
 
 
 def test_tenant_ddl_has_all_tables_and_schema():
