@@ -199,6 +199,11 @@ had relied on the old default) and gains an `ABSENT` sentinel to leave a claim o
 oracle. Mutants P36 (empty claim admits anything again) and P37 (a claim with no
 usable pattern becomes `*`).
 
+Results: offline 188 passed, 6 skipped (PgStore); against the dev Postgres :5434 in
+a throwaway database `prov_fixverify_<hex>` (created and dropped for the run):
+**194 passed, 0 skipped**. Fuzz at FUZZ_ITERATIONS=1000, seeds 20261230/7/8/9: 10
+passed each. Mutation harness (with that database): **37/37 killed**.
+
 ## Decisions needed
 
 - Which other roles besides `system_admin` are reserved (e.g. `tenant_admin`,
