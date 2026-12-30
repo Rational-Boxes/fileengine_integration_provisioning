@@ -25,6 +25,7 @@ class FakeFolderActions:
         self.sets: dict[str, dict] = {}
         self.templates: dict[str, dict] = {}
         self.requests: list[tuple[str, str, dict]] = []
+        self.params: list[tuple[str, str, dict]] = []
         self._n = 0
         # Number of upcoming classifier-set PUTs to answer 409 (someone else saved).
         self.conflicts = 0
@@ -37,6 +38,7 @@ class FakeFolderActions:
         body = json.loads(request.content) if request.content else {}
         path, method = request.url.path, request.method
         self.requests.append((method, path, body))
+        self.params.append((method, path, dict(request.url.params)))
         assert request.headers.get("x-tenant") == "t1"
         if path == "/classifier-sets" and method == "GET":
             want = request.url.params.get("managed_by")
@@ -130,8 +132,11 @@ def test_first_provision_creates_the_set_with_its_classifiers(fa, resources):
 
 def test_lookup_filters_by_managed_by(fa, resources):
     _apply_set(resources)
-    gets = [r for r in fa.requests if r[0] == "GET" and r[1] == "/classifier-sets"]
+    gets = [p for m, path, p in fa.params if m == "GET" and path == "/classifier-sets"]
     assert gets, "looks the set up before creating"
+    # The name promises a FILTER: the lookup must ask for this marker's sets
+    # only (it used to assert merely that some GET happened).
+    assert all(p.get("managed_by") == MARKER for p in gets), gets
 
 
 def test_second_provision_updates_in_place(fa, resources):

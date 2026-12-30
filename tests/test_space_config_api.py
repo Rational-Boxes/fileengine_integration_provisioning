@@ -30,9 +30,9 @@ def test_get_config_scope_denied_and_not_found():
     uid = _apply(client)
     r = client.get(f"/v1/provisioning/spaces/{uid}/config?tenant=t1",
                    headers=_tok(prov_tenants=["other"]))
-    assert r.status_code == 403
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "tenant_not_allowed"
     r = client.get("/v1/provisioning/spaces/does-not-exist/config?tenant=t1", headers=_tok())
-    assert r.status_code == 404
+    assert r.status_code == 404 and r.json()["detail"]["code"] == "not_found"
 
 
 # A blueprint whose patchable param feeds only an action's config (an automation param),
