@@ -43,12 +43,18 @@ def _harness(env=None, tenant_valid=True):
     return client, prov, core
 
 
+ABSENT = object()   # _tok(claim=ABSENT) leaves the claim out of the token
+
+
 def _tok(**over):
+    # prov_principals is stamped: since decision 3 (2026-12-30) an absent or
+    # empty claim grants nothing, and _doc() grants role:${role}.
     claims = {"sub": "acme-crm", "tenant": "t1", "amr": ["integration"],
               "capabilities": ["provisioning"], "prov_namespace": "acme",
               "prov_tenants": ["*"], "aip": [], "prov_actions": "*", "prov_resources": "*",
-              "exp": int(time.time()) + 300}
+              "prov_principals": ["role:*"], "exp": int(time.time()) + 300}
     claims.update(over)
+    claims = {k: v for k, v in claims.items() if v is not ABSENT}
     return {"Authorization": "Bearer " + jwt.encode(claims, SECRET, algorithm="HS256")}
 
 

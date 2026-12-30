@@ -139,7 +139,10 @@ embedding-kit §14.1) so this service enforces without reading the registry itse
   set a pattern (e.g. a tenant-name prefix) only to sub-scope.
 - `prov_roots: [uid|path, ..]` — root prefix(es) under which spaces may be created.
 - `prov_principals: [pattern, ..]` — role/claim patterns it may grant (e.g.
-  `role:project:*`), never `system_admin`.
+  `role:project:*`), never `system_admin`. **No default: an absent or empty claim
+  means the integration may grant no principal at all**, so a blueprint with any ACL
+  grant is refused (403 `principal_not_allowed`). The issuer must stamp the patterns
+  the integration needs.
 - `prov_actions: [machine_name, ..] | "*"` — **optional** restriction on which
   installed folder_action machine names it may configure. **Default `"*"` (any
   installed action, §5.3);** set a list only to narrow a specific integration. Also

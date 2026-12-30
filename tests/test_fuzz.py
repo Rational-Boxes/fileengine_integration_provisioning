@@ -279,6 +279,38 @@ def test_fuzz_tenant_and_action_scopes():
             assert not ctx.resource_allowed("classifier_set")
 
 
+def _oracle_principal(claim, principal):
+    """Decision 3: only a listed pattern (exact, ``*``, or trailing-``*`` glob)
+    admits a principal; an absent/empty claim admits none; system_admin never."""
+    if not isinstance(principal, str):
+        return False
+    name = principal.split(":", 1)[1] if principal.startswith("role:") else principal
+    if name.strip().lower() == "system_admin":
+        return False
+    pats = claim if isinstance(claim, list) else ([] if claim is None else [claim])
+    return any(isinstance(p, str) and (p == "*" or p == principal
+                                       or (p.endswith("*") and principal.startswith(p[:-1])))
+               for p in pats)
+
+
+def test_fuzz_prov_principals_admits_only_listed_patterns():
+    r = F.rng("prov_principals")
+    principals = ["role:eng", "role:project:x", "role:project", "role:finance", "role:system_admin",
+                  "role: SYSTEM_ADMIN ", "system_admin", "user:bob", "", "*", "role:", "rоle:eng",
+                  "role:eng\x00", "a" * 1000, None, 5]
+    for i in range(F.iterations()):
+        claim = r.choice([None, [], "", [""], [None], [5], "role:*",
+                          r.sample(["*", "role:*", "role:project:*", "role:eng", "user:*", "",
+                                    "role:project", "*x", "role:eng "], r.randint(0, 3))])
+        claims = {"sub": "i"} if claim is None else {"sub": "i", "prov_principals": claim}
+        ctx = auth.context_from_claims(claims)
+        for principal in principals + [F.hostile_string(r)[:40]]:
+            assert ctx.principal_allowed(principal) == _oracle_principal(claim, principal), \
+                F.where(i, (claim, principal))
+        if claim is None or claim in ([], [None], [5]):
+            assert not any(ctx.principal_allowed(p) for p in principals), F.where(i, claim)
+
+
 # --- schema naming -------------------------------------------------------------
 
 def test_fuzz_schema_name_is_always_a_safe_identifier():

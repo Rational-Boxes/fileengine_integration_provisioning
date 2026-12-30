@@ -144,4 +144,16 @@ CASES = [
          find="                     req.integration_id, 1 if inserted else 0))",
          replace="                     req.integration_id, 1))",
          tests=[T + "test_pgstore.py"]),
+    # --- decision 3 (2026-12-30): absent/empty prov_principals grants nothing ---
+    dict(id="P36", file=AU, why="principal_allowed: an absent/empty claim admits any grant again",
+         find="        pats = [p for p in self.prov_principals if isinstance(p, str)]\n",
+         replace="        pats = [p for p in self.prov_principals if isinstance(p, str)]\n"
+                 "        if not self.prov_principals:\n            return True\n",
+         tests=[T + "test_hardening_units.py",
+                T + "test_fuzz.py::test_fuzz_prov_principals_admits_only_listed_patterns"]),
+    dict(id="P37", file=AU, why="principal_allowed: a claim with no usable pattern admits any grant",
+         find="        pats = [p for p in self.prov_principals if isinstance(p, str)]\n",
+         replace="        pats = [p for p in self.prov_principals if isinstance(p, str)] or [\"*\"]\n",
+         tests=[T + "test_hardening_units.py",
+                T + "test_fuzz.py::test_fuzz_prov_principals_admits_only_listed_patterns"]),
 ]

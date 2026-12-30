@@ -11,7 +11,7 @@ from provisioning_service import auth, blueprint as bp, netutil  # noqa: E402
 from provisioning_service.engine import Engine  # noqa: E402
 
 from fakes import FakeActions, FakeCore, FakeResources  # noqa: E402
-from test_api import _body, _harness, _tok  # noqa: E402
+from test_api import ABSENT, _body, _doc, _harness, _tok  # noqa: E402
 from test_engine import _req  # noqa: E402
 
 
@@ -118,13 +118,47 @@ def test_prov_principals_refusal_names_the_principal_and_grants_nothing():
     assert [c for c in core.calls if c[0] in ("grant", "make_dir")] == []
 
 
-@pytest.mark.parametrize("scope", [None, ["*"], ["role:*"]])
+@pytest.mark.parametrize("scope", [None, [], ["*"], ["role:*"]])
 def test_system_admin_is_never_grantable(scope):
     client, _prov, core = _harness()
-    claims = {} if scope is None else {"prov_principals": scope}
+    claims = {"prov_principals": ABSENT if scope is None else scope}
     r = _post(client, _body(params={"code": "X", "role": "system_admin"}), **claims)
     assert r.status_code == 403 and r.json()["detail"]["code"] == "principal_not_allowed"
     assert not [c for c in core.calls if c[0] == "grant"]
+
+
+@pytest.mark.parametrize("scope", [None, [], [""], [5], ""])
+def test_an_absent_or_empty_prov_principals_claim_grants_nothing(scope):
+    # Decision 3 (2026-12-30): no claim, an empty list, or a claim with no usable
+    # pattern admits NO grant, on POST /spaces and PATCH .../config alike.
+    client, _prov, core = _harness()
+    r = _post(client, _body(params={"code": "X", "role": "eng"}),
+              prov_principals=ABSENT if scope is None else scope)
+    assert r.status_code == 403 and r.json()["detail"] == {"code": "principal_not_allowed",
+                                                          "principal": "role:eng"}, r.text
+    assert [c for c in core.calls if c[0] in ("grant", "make_dir")] == []
+
+
+def test_an_absent_prov_principals_claim_still_applies_a_tree_with_no_grants():
+    client, _prov, core = _harness()
+    doc = _doc()
+    doc["params"].pop("role")
+    doc["root"].pop("acls")
+    r = _post(client, _body(blueprint=doc, params={"code": "X"}), prov_principals=ABSENT)
+    assert r.status_code == 200, r.text
+    assert not [c for c in core.calls if c[0] == "grant"]
+
+
+def test_patch_config_with_an_absent_prov_principals_claim_grants_nothing():
+    client, _prov, core = _harness()
+    uid = _post(client, _body(params={"code": "X", "role": "eng"})).json()["space_uid"]
+    from fastapi.testclient import TestClient
+    c = TestClient(client.app, raise_server_exceptions=False)
+    before = len([x for x in core.calls if x[0] == "grant"])
+    r = c.patch(f"/v1/provisioning/spaces/{uid}/config", json={"tenant": "t1", "params": {"role": "eng"}},
+                headers=_tok(prov_principals=ABSENT))
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "principal_not_allowed", r.text
+    assert len([x for x in core.calls if x[0] == "grant"]) == before
 
 
 def test_patching_params_cannot_repoint_a_grant_outside_prov_principals():

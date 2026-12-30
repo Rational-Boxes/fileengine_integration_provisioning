@@ -181,16 +181,26 @@ passed, 0 skipped**. Fuzz at FUZZ_ITERATIONS=1000, seeds 20261230/7/8/9: green.
 Mutation harness (with that database): **35/35 killed**. No LDAP/Redis/core-backed
 suites exist in this repo (everything else is fakes).
 
+## Resolved by decision (2026-12-30)
+
+| item | decision | fix |
+|---|---|---|
+| absent/empty `prov_principals` claim (was: no ceiling beyond `system_admin`) | 3: an empty or missing claim means NO grants; an integration may grant only principals matching its claim | `src/provisioning_service/auth.py` `IntegrationContext.principal_allowed`: the "empty claim admits anything" branch is gone; only a listed string pattern (exact, `*`, or trailing-`*` glob) admits a principal, so no claim, `[]`, `""`, or a claim with no string pattern refuses every grant (403 `principal_not_allowed`, on `POST /spaces` and `PATCH /spaces/{uid}/config`). A tree with no ACL grants still applies with no claim. SPEC §3.1 and INTEGRATION_GUIDE §claims updated |
+
+Tests: the shared `tests/test_api.py::_tok` fixture now stamps
+`prov_principals: ["role:*"]` (every API test whose blueprint grants `role:${role}`
+had relied on the old default) and gains an `ABSENT` sentinel to leave a claim out;
+`test_hardening_units.py::test_an_absent_or_empty_prov_principals_claim_grants_nothing`
+(absent, `[]`, `[""]`, `[5]`, `""`), `::test_an_absent_prov_principals_claim_still_applies_a_tree_with_no_grants`,
+`::test_patch_config_with_an_absent_prov_principals_claim_grants_nothing`;
+`test_system_admin_is_never_grantable` now really runs its "absent" case (it used
+`{}`, which inherited the fixture's claims) and adds `[]`. Fuzz:
+`test_fuzz.py::test_fuzz_prov_principals_admits_only_listed_patterns` against an
+oracle. Mutants P36 (empty claim admits anything again) and P37 (a claim with no
+usable pattern becomes `*`).
+
 ## Decisions needed
 
-- **An absent/empty `prov_principals` claim.** Implemented: no ceiling beyond the
-  always-refused `system_admin` (what every existing token and test assumed). SPEC
-  §3.1 gives `prov_tenants`/`prov_actions`/`prov_resources` an explicit `"*"` default
-  but none for `prov_principals`, so fail-closed (empty = may grant nothing) is also
-  a reading. Options: (a) keep as is; (b) empty = no grants, requiring every issuer
-  to stamp the claim. **Recommendation: (b)** once the issuer is known to stamp it —
-  no issuer for these claims exists in this workspace yet, so (b) now would break
-  every token in the wild.
 - Which other roles besides `system_admin` are reserved (e.g. `tenant_admin`,
   `erasure_admins`)? SPEC names only `system_admin`; only that one is refused.
 
@@ -207,6 +217,11 @@ suites exist in this repo (everything else is fakes).
 
 ## Deploy notes
 
+- **Decision 3 (2026-12-30): a token with no `prov_principals` claim, or an empty one,
+  can no longer grant any principal.** Every blueprint with an ACL grant is refused
+  403 `principal_not_allowed` until the issuer stamps the patterns the integration
+  needs (e.g. `["role:project:*"]`). Check the integration registry / token issuer
+  for every provisioning integration before deploying; trees without ACLs are unaffected.
 - `prov_principals` is now enforced: a token whose claim is set but does not cover
   every principal its blueprints grant now gets 403 `principal_not_allowed` (also on
   `PATCH .../config`). Any blueprint granting `role:system_admin` is refused.

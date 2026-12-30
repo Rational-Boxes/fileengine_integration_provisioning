@@ -63,13 +63,12 @@ class IntegrationContext:
     def principal_allowed(self, principal: str) -> bool:
         """SPEC §3.1 ``prov_principals``: the role/claim patterns this
         integration may grant (exact, or a trailing-``*`` prefix glob), never
-        ``system_admin``. An absent/empty claim sets no ceiling beyond that
-        (see TESTING_REPORT.md, "Decisions needed")."""
+        ``system_admin``. An absent or empty claim admits NO grant
+        (decision 3, 2026-12-30): an integration may grant only principals
+        its claim names."""
         if not isinstance(principal, str) or _is_reserved_principal(principal):
             return False
         pats = [p for p in self.prov_principals if isinstance(p, str)]
-        if not self.prov_principals:
-            return True
         for p in pats:
             if p == "*" or p == principal or (p.endswith("*") and principal.startswith(p[:-1])):
                 return True
