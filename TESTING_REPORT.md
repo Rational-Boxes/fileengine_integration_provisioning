@@ -214,11 +214,13 @@ passed each. Mutation harness (with that database): **37/37 killed**.
 - `ref_count` is never decremented (soft-deleting a space keeps its resources
   "in use"; `force=true` is the way out) — same as `InMemoryStore`; SPEC does not say.
 - Unknown `parent_uid` / any core error during apply is still an unmapped 500 (needs a live core).
-- `schema_name` collisions (`Acme-1`/`acme_1`, 63-byte truncation); `::ffff:` mapped
-  IPv4 vs `aip`; `exp` = 2**63 tokens; `GET /spaces` listing and `PATCH /spaces/{uid}`
-  — unchanged, as listed above.
-- A NUL in a *query* parameter (`?tenant=`) still reaches psycopg as a 500 (no
-  longer poisons the connection).
+- `schema_name`: the 63-byte truncation collision remains. The tenant name rule has
+  no length bound, so two names that share their first 56 characters still share a
+  schema. The `Acme-1`/`acme_1` collision is closed (decision 1, below). Also
+  unchanged, as listed above: `::ffff:` mapped IPv4 vs `aip`; `exp` = 2**63 tokens;
+  `GET /spaces` listing and `PATCH /spaces/{uid}`.
+- A NUL in any *query* parameter other than `?tenant=` still reaches psycopg as a 500
+  (it no longer poisons the connection). `?tenant=` is now a 422 (decision 1).
 
 ## Deploy notes
 
@@ -236,3 +238,34 @@ passed each. Mutation harness (with that database): **37/37 killed**.
 - `mode` other than create/reconcile/enforce is now 422.
 - Check the integration registry / token issuer's `prov_principals`, `prov_roots`,
   `prov_actions`, `prov_resources` values before deploying. No env key changed.
+
+## Resolved by decision 1: the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+`. A case variant is lower-cased first, the value must be ASCII,
+and anything else fails closed and is never passed through. `schema.valid_tenant_name`
+is a verbatim copy of the doors' shared helper. Claim and principal logic (`auth.py`)
+was not touched.
+
+| where | change (file: one line) |
+|---|---|
+| body `tenant` of `POST /spaces`, `PATCH /spaces/{uid}/config`, `POST /resources` | `api.py`: a `field_validator` on each body. A tenant name is lower-cased, anything else is **422**, raised before the `prov_tenants` scope check, the LDAP OU check and any schema name. `T1` now meets a `["t1"]` scope, and `t1-other` can no longer meet a `t1*` glob |
+| `?tenant=` on `GET /spaces`, `GET /spaces/{uid}`, `GET /spaces/{uid}/config`, `DELETE /spaces/{uid}`, `DELETE /resources/{type}/{name}` | `api.tenant_query` dependency, declared after `require_integration`, so an unauthenticated call stays 401. Anything else is **422** `{"code": "invalid_tenant"}` |
+| `schema.schema_name` | refuses (`ValueError`) a value that is not a tenant name instead of slugifying it. This closes the `Acme-1`/`acme_1` shared-schema gap. Empty or `None` is still `tenant_default` |
+
+Tests: `tests/test_tenant_name_rule.py` (55). `test_schema.py` now asserts refusal.
+Two fuzz targets check against an independent oracle:
+`test_fuzz_schema_name_is_always_a_safe_identifier` and the new
+`test_fuzz_request_tenant_fields_follow_the_rule`. Mutants P38–P43 were added.
+
+Results: offline 252 passed, 6 skipped (PgStore). Against the dev Postgres :5434 in a
+throwaway database `fixverify_prov_<ts>`, created and dropped for each run: **258
+passed, 0 skipped**. Fuzz at `FUZZ_ITERATIONS=1000` on seeds 7 and 99: 11 passed
+each. Mutation harness: **43/43 killed**. P33–P35 (PgStore) gave no verdict without a
+database and were killed in a second run against a throwaway database.
+
+Deploy note: an integration that sends a tenant that is not a tenant name (upper
+case is fine, since it is lower-cased) now gets 422 instead of being provisioned into a
+slugified schema. Before deploying, check the tenant values the integrations send.
+Existing `tenant_<slug>` schemas created from such names are not migrated. No env key
+changes.
