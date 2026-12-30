@@ -95,28 +95,35 @@ def test_resource_apply_find_and_forced_delete(store):
     assert store.find_resource(t, "acme", "classifier_set", "shared") is None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG: PgStore.persist never records result.resources nor touches "
-    "provisioned_resource.ref_count (InMemoryStore does), so in production "
-    "ref_count stays 0 and DELETE /resources answers 200 for a resource a "
-    "provisioned space still uses — the resource_in_use guard is dead code"))
 def test_a_resource_used_by_a_space_is_counted_and_not_deletable(store):
+    """Was a bug: PgStore never maintained ref_count, so the resource_in_use
+    guard on DELETE /resources was dead code in production."""
     t = store.tenant
+    used = [{"ref": "r", "type": "classifier_set", "name": "acme/x", "id": "cs:1", "action": "applied"}]
     store.apply_resource(t, "acme", "classifier_set", "acme/x", "cs:1", "acme")
-    store.persist(t, _req(t), _result(resources=[
-        {"ref": "r", "type": "classifier_set", "name": "acme/x", "id": "cs:1", "action": "applied"}]))
+    store.persist(t, _req(t), _result(resources=used))
     assert store.find_resource(t, "acme", "classifier_set", "acme/x")["ref_count"] == 1
+    store.persist(t, _req(t, version="2"), _result(resources=used))   # a reconcile is not a new user
+    assert store.find_resource(t, "acme", "classifier_set", "acme/x")["ref_count"] == 1
+    store.persist(t, _req(t, external_id="p2"), _result(space_uid="uid-2", resources=used))
+    assert store.find_resource(t, "acme", "classifier_set", "acme/x")["ref_count"] == 2
     assert store.delete_resource(t, "acme", "classifier_set", "acme/x") is False
+    assert store.delete_resource(t, "acme", "classifier_set", "acme/x", force=True) is True
 
 
-@pytest.mark.xfail(strict=True, raises=psycopg.errors.InFailedSqlTransaction, reason=(
-    "BUG: PgStore shares ONE connection (autocommit off) and never rolls back on "
-    "error, so a single failed statement leaves it in an aborted transaction and "
-    "every later request, for every integration and tenant, fails until the "
-    "process restarts. Reachable: GET /v1/provisioning/spaces?tenant=<never "
-    "provisioned>&external_id=x reads a schema that does not exist (that route "
-    "does not ensure_tenant), with the default prov_tenants '*'"))
+def test_a_resource_first_seen_in_a_space_is_recorded_and_counted(store):
+    """As InMemoryStore does: a space's resource need not have come through
+    POST /resources to be counted."""
+    t = store.tenant
+    store.persist(t, _req(t), _result(resources=[
+        {"ref": "r", "type": "notify_template", "name": "acme/n", "id": "nt:1", "action": "applied"}]))
+    got = store.find_resource(t, "acme", "notify_template", "acme/n")
+    assert got == {"service_object_id": "nt:1", "ref_count": 1}
+
+
 def test_one_failed_statement_does_not_poison_the_store(store):
+    """Was a bug: one shared connection, no rollback, so a single failed
+    statement aborted the transaction for every later request."""
     t = store.tenant
     with pytest.raises(psycopg.errors.UndefinedTable):
         store.find_space(f"neverprovisioned{uuid.uuid4().hex[:8]}", "acme", "p1")

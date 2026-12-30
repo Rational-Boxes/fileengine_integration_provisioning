@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from typing import Any, Optional, Protocol, runtime_checkable
 
 from . import schema
@@ -119,7 +120,7 @@ class InMemoryStore:
 
 
 class PgStore:
-    """Real psycopg store. Thin; integration-tested against Postgres (not unit tests)."""
+    """Real psycopg store. Thin; tested against Postgres in tests/test_pgstore.py."""
 
     def __init__(self, config):
         self.config = config
@@ -130,9 +131,19 @@ class PgStore:
         # tenant needed provisioning and run the same DDL.
         self._lock = threading.Lock()
         self._provisioned: set[str] = set()
+        # One shared connection, so one transaction at a time on it: every
+        # operation runs under this lock inside _tx(), which commits on success
+        # and ROLLS BACK on any error. Without that, one failed statement left
+        # the connection aborted and every later request, for every tenant,
+        # failed InFailedSqlTransaction until a restart.
+        self._db = threading.RLock()
 
     def _conn(self):
         import psycopg  # lazy
+        if self._pool is not None and self._pool.closed:
+            with self._lock:
+                if self._pool is not None and self._pool.closed:
+                    self._pool = None          # reconnect after a lost connection
         if self._pool is None:
             with self._lock:
                 if self._pool is None:
@@ -142,20 +153,35 @@ class PgStore:
                         password=c.pg_password, dbname=c.pg_database, autocommit=False)
         return self._pool
 
+    @contextmanager
+    def _tx(self):
+        """The connection, for one operation: committed on success, rolled back
+        on any error (so the error stays this request's alone)."""
+        with self._db:
+            conn = self._conn()
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001 - a dead connection; _conn reopens it
+                    pass
+                raise
+
     def ensure_tenant(self, tenant: str) -> None:
         """Idempotent, and now also memoised: this used to re-run the whole
         tenant DDL on every provisioning request rather than once per tenant."""
         if tenant in self._provisioned:
             return
-        conn = self._conn()
-        with self._lock:
+        with self._tx() as conn:            # _tx's lock serialises the check
             if tenant not in self._provisioned:
                 schema.ensure_tenant_schema(conn, tenant)
                 self._provisioned.add(tenant)
 
     def find_space(self, tenant, integration_id, external_id):
         s = schema.schema_name(tenant)
-        with self._conn().cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'SELECT id, space_uid, blueprint_name, version, status '
                 f'FROM "{s}".provisioned_space WHERE integration_id=%s AND external_id=%s',
@@ -168,7 +194,7 @@ class PgStore:
 
     def list_spaces(self, tenant):
         s = schema.schema_name(tenant)
-        with self._conn().cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'SELECT space_uid, integration_id, external_id, blueprint_name, version, status '
                 f'FROM "{s}".provisioned_space')
@@ -178,9 +204,8 @@ class PgStore:
 
     def persist(self, tenant, req, result) -> dict:
         s = schema.schema_name(tenant)
-        conn = self._conn()
         row = _space_row(req, result)
-        with conn.cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'INSERT INTO "{s}".provisioned_space '
                 f'(external_id, integration_id, tenant, space_uid, blueprint_name, version, '
@@ -189,11 +214,27 @@ class PgStore:
                 f'ON CONFLICT (integration_id, external_id) DO UPDATE SET '
                 f' space_uid=EXCLUDED.space_uid, version=EXCLUDED.version, '
                 f' last_blueprint=EXCLUDED.last_blueprint, params=EXCLUDED.params, '
-                f' status=EXCLUDED.status, last_applied_at=now() RETURNING id',
+                f' status=EXCLUDED.status, last_applied_at=now() '
+                f'RETURNING id, (xmax = 0) AS inserted',
                 (req.external_id, req.integration_id, req.tenant, result.space_uid,
                  result.blueprint_name, result.version, json.dumps(req.blueprint),
                  json.dumps(req.params), result.status))
-            space_id = cur.fetchone()[0]
+            space_id, inserted = cur.fetchone()
+            # The resources this space uses, counted once per space (on its
+            # first persist, as InMemoryStore does): ref_count is what the
+            # resource_in_use guard on DELETE /resources reads.
+            for r in result.resources:
+                cur.execute(
+                    f'INSERT INTO "{s}".provisioned_resource '
+                    f'(tenant, namespace, type, name, service_object_id, managed_by, ref_count) '
+                    f'VALUES (%s,%s,%s,%s,%s,%s,%s) '
+                    f'ON CONFLICT (namespace, type, name) DO UPDATE SET '
+                    f' service_object_id=EXCLUDED.service_object_id, '
+                    f' managed_by=EXCLUDED.managed_by, '
+                    f' ref_count=provisioned_resource.ref_count + EXCLUDED.ref_count, '
+                    f' updated_at=now()',
+                    (tenant, req.namespace, r["type"], r["name"], r.get("id"),
+                     req.integration_id, 1 if inserted else 0))
             for n in result.nodes:
                 if n.get("uid"):
                     cur.execute(
@@ -213,14 +254,12 @@ class PgStore:
                  json.dumps({"nodes": result.nodes, "actions": result.actions,
                              "resources": result.resources, "warnings": result.warnings}),
                  req.integration_id))
-        conn.commit()
         row["id"] = space_id
         return row
 
     def get_space_by_uid(self, tenant, space_uid):
         s = schema.schema_name(tenant)
-        conn = self._conn()
-        with conn.cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'SELECT id, external_id, integration_id, space_uid, blueprint_name, '
                 f'version, status, last_blueprint, params FROM "{s}".provisioned_space '
@@ -244,18 +283,15 @@ class PgStore:
 
     def soft_delete_space(self, tenant, space_uid):
         s = schema.schema_name(tenant)
-        conn = self._conn()
-        with conn.cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(f'UPDATE "{s}".provisioned_space SET status=%s WHERE space_uid=%s',
                         ("deleted", space_uid))
             n = cur.rowcount
-        conn.commit()
         return n > 0
 
     def apply_resource(self, tenant, namespace, rtype, name, service_object_id, managed_by):
         s = schema.schema_name(tenant)
-        conn = self._conn()
-        with conn.cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'INSERT INTO "{s}".provisioned_resource '
                 f'(tenant, namespace, type, name, service_object_id, managed_by) '
@@ -264,13 +300,12 @@ class PgStore:
                 f' service_object_id=EXCLUDED.service_object_id, updated_at=now() RETURNING id',
                 (tenant, namespace, rtype, name, service_object_id, managed_by))
             rid = cur.fetchone()[0]
-        conn.commit()
         return {"id": rid, "namespace": namespace, "type": rtype, "name": name,
                 "service_object_id": service_object_id}
 
     def find_resource(self, tenant, namespace, rtype, name):
         s = schema.schema_name(tenant)
-        with self._conn().cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'SELECT service_object_id, ref_count FROM "{s}".provisioned_resource '
                 f'WHERE namespace=%s AND type=%s AND name=%s', (namespace, rtype, name))
@@ -279,12 +314,10 @@ class PgStore:
 
     def delete_resource(self, tenant, namespace, rtype, name, force=False):
         s = schema.schema_name(tenant)
-        conn = self._conn()
-        with conn.cursor() as cur:
+        with self._tx() as conn, conn.cursor() as cur:
             cur.execute(
                 f'DELETE FROM "{s}".provisioned_resource '
                 f'WHERE namespace=%s AND type=%s AND name=%s AND (ref_count=0 OR %s)',
                 (namespace, rtype, name, force))
             n = cur.rowcount
-        conn.commit()
         return n > 0

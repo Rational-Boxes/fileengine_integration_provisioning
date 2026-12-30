@@ -91,3 +91,96 @@ def test_a_client_supplied_xff_hop_is_not_believed():
     ip = netutil.derive_client_ip("127.0.0.1", "6.6.6.6, 198.51.100.7, 10.0.0.2",
                                   trusted_proxies=["127.0.0.1", "10.0.0.0/24"])
     assert ip == "198.51.100.7"
+
+
+# --- fix/hardening-findings: the scope ceilings, exactly ---------------------------
+
+def _post(client, body, **claims):
+    from fastapi.testclient import TestClient
+    c = TestClient(client.app, raise_server_exceptions=False)
+    return c.post("/v1/provisioning/spaces", json=body, headers=_tok(**claims))
+
+
+def test_prov_principals_admits_a_matching_grant_and_its_glob():
+    client, _prov, core = _harness()
+    r = _post(client, _body(params={"code": "X", "role": "project:x"}),
+              prov_principals=["role:project:*"])
+    assert r.status_code == 200, r.text
+    assert any(c[0] == "grant" and c[2] == "role:project:x" for c in core.calls), core.calls
+
+
+def test_prov_principals_refusal_names_the_principal_and_grants_nothing():
+    client, _prov, core = _harness()
+    r = _post(client, _body(params={"code": "X", "role": "project"}),   # "role:project" ≠ "role:project:*"
+              prov_principals=["role:project:*"])
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "principal_not_allowed"
+    assert r.json()["detail"]["principal"] == "role:project"
+    assert [c for c in core.calls if c[0] in ("grant", "make_dir")] == []
+
+
+@pytest.mark.parametrize("scope", [None, ["*"], ["role:*"]])
+def test_system_admin_is_never_grantable(scope):
+    client, _prov, core = _harness()
+    claims = {} if scope is None else {"prov_principals": scope}
+    r = _post(client, _body(params={"code": "X", "role": "system_admin"}), **claims)
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "principal_not_allowed"
+    assert not [c for c in core.calls if c[0] == "grant"]
+
+
+def test_patching_params_cannot_repoint_a_grant_outside_prov_principals():
+    client, _prov, core = _harness()
+    r = _post(client, _body(params={"code": "X", "role": "project:x"}), prov_principals=["role:project:*"])
+    uid = r.json()["space_uid"]
+    from fastapi.testclient import TestClient
+    c = TestClient(client.app, raise_server_exceptions=False)
+    before = len([x for x in core.calls if x[0] == "grant"])
+    r = c.patch(f"/v1/provisioning/spaces/{uid}/config", json={"tenant": "t1", "params": {"role": "finance"}},
+                headers=_tok(prov_principals=["role:project:*"]))
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "principal_not_allowed"
+    assert len([x for x in core.calls if x[0] == "grant"]) == before
+
+
+def test_prov_roots_admits_the_default_root_when_listed_and_an_explicit_listed_parent():
+    client, _prov, core = _harness()
+    assert _post(client, _body(), prov_roots=[core.root_uid()]).status_code == 200
+    r = _post(client, _body(parent_uid="elsewhere", external_id="p2"), prov_roots=[core.root_uid()])
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "root_not_allowed"
+
+
+def test_a_list_scope_is_exact_too():
+    ctx = auth.context_from_claims({"sub": "i", "prov_actions": ["move_review"],
+                                    "prov_resources": ["classifier_set"]})
+    assert ctx.action_allowed("move_review") and not ctx.action_allowed("move")
+    assert ctx.resource_allowed("classifier_set") and not ctx.resource_allowed("classifier")
+    ctx = auth.context_from_claims({"sub": "i", "prov_actions": "move_review", "prov_resources": 5})
+    assert ctx.action_allowed("move_review") and not ctx.resource_allowed("classifier_set")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("external_id", "p\x00"), ("version", "\ud800"), ("tenant", "t1\x00"),
+])
+def test_unstorable_strings_are_a_422(field, value):
+    import json as _json
+    from fastapi.testclient import TestClient
+    client, _prov, core = _harness()
+    c = TestClient(client.app, raise_server_exceptions=False)
+    body = _body(**{field: value})
+    r = c.post("/v1/provisioning/spaces", content=_json.dumps(body),
+               headers={**_tok(), "Content-Type": "application/json"})
+    assert r.status_code == 422, (r.status_code, r.text[:200])
+    assert all("input" not in e for e in r.json()["detail"])
+    assert not [x for x in core.calls if x[0] == "make_dir"]
+
+
+@pytest.mark.parametrize("mode", ["create", "reconcile", "enforce"])
+def test_every_documented_mode_is_accepted(mode):
+    client, _prov, _core = _harness()
+    assert _post(client, _body(mode=mode)).status_code == 200
+
+
+def test_the_root_dot_address_resolves_to_the_space_root():
+    client, prov, core = _harness()
+    doc = _body()["blueprint"]
+    doc["actions"][0]["config"]["root"] = "${node:.}"
+    assert _post(client, _body(blueprint=doc)).status_code == 200
+    assert prov.actions.by_ref("route")["config"]["root"] == core.path_uid("ACME")

@@ -5,9 +5,8 @@
 Each target checks a PROPERTY against an independent oracle. Out-of-range
 inputs (negatives, zero, max+1, 2**63/2**64, NaN, empty, 100k chars, NUL,
 invalid UTF-8, traversal, wrong types, deep nesting, homoglyphs) are mixed into
-every target. FUZZ_ITERATIONS / FUZZ_SEED: see _fuzz.py. Known product bugs are
-pinned as strict xfails in test_fuzz_found_bugs.py; a tolerance here names the
-test that pins it.
+every target. FUZZ_ITERATIONS / FUZZ_SEED: see _fuzz.py. The product bugs these
+found are fixed and kept as regression tests in test_fuzz_found_bugs.py.
 """
 import ipaddress
 import json
@@ -86,9 +85,9 @@ def test_fuzz_validate_reports_every_dangling_reference():
     r = F.rng("validate_refs")
     for i in range(F.iterations()):
         doc = _doc()
-        # NOT "${code}" (the root's written name): ${node:${code}} cannot be
-        # written at all — KNOWN GAP, test_fuzz_found_bugs.test_the_root_can_be_referenced_by_a_node_token
-        good_nodes = ["Incoming", "Approved"]
+        # The root by "." / "/" (${node:${code}} cannot be written; see
+        # test_fuzz_found_bugs.test_the_root_can_be_referenced_by_a_node_token).
+        good_nodes = ["Incoming", "Approved", ".", "/"]
         targets = []
         for _ in range(r.randint(1, 4)):
             kind = r.choice(["node", "resource", "param"])
@@ -225,11 +224,10 @@ def test_fuzz_token_verify_refuses_with_tokenerror_only():
     r = F.rng("verify_token")
     for i in range(F.iterations()):
         claims = {"sub": "acme"}
-        # [1] / {"a": 1} are left out: PyJWT raises TypeError for them, which
-        # escapes verify_bridge_token — KNOWN BUG,
-        # test_fuzz_found_bugs.test_a_signed_token_with_a_non_numeric_exp_is_a_tokenerror
+        # [1] / {"a": 1}: PyJWT's TypeError used to escape (fixed; see
+        # test_fuzz_found_bugs.test_a_signed_token_with_a_non_numeric_exp_is_a_tokenerror).
         exp = r.choice([int(time.time()) + 300, int(time.time()) - 1, 0, -1, 2**31, 2**63, "soon",
-                        None, 1.5, float("nan"), ""])
+                        None, 1.5, float("nan"), "", [1], {"a": 1}])
         if exp is not None:
             claims["exp"] = exp
         secret = r.choice([SECRET, SECRET + "x", "short", SECRET.upper()])
@@ -337,10 +335,6 @@ def test_fuzz_apply_space_bodies_never_500():
         resp = client.post("/v1/provisioning/spaces", content=json.dumps(body),
                            headers={**_tok(), "Content-Type": "application/json"})
         case = (broke, {k: (str(v)[:60]) for k, v in body.items() if k != "blueprint"})
-        if resp.status_code == 500:
-            # KNOWN BUG: test_fuzz_found_bugs.test_a_wrong_typed_blueprint_is_a_422_not_a_500
-            assert broke is not None or _unrenderable(body), F.where(i, case)
-            continue
         assert resp.status_code in (200, 403, 409, 422), F.where(i, (case, resp.status_code, resp.text[:200]))
         if resp.status_code == 200:
             ok += 1

@@ -37,6 +37,10 @@ def verify_bridge_token(token: str, secret: str, *, leeway: int = 0,
         raise TokenError("token expired") from e
     except jwt.InvalidTokenError as e:
         raise TokenError(f"invalid token: {e}") from e
+    except (TypeError, ValueError) as e:
+        # PyJWT compares a signed but non-numeric exp (a list/object) with
+        # TypeError; this function promises TokenError for any bad token.
+        raise TokenError("invalid token: malformed claims") from e
     if not isinstance(claims, dict):
         raise TokenError("malformed claims")
     return claims
