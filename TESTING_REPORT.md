@@ -151,3 +151,68 @@ All `xfail(strict=True, raises=<the exception the bug produces>)`.
 - Tokens with `exp` = 2**63 verify (never expire): an issuer-side policy question.
 - `GET /spaces` lists nothing without `external_id` (documented "later"), and
   `PATCH /spaces/{uid}` (re-apply) from SPEC §6.1 is not implemented — not tested here.
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+| bug | fix |
+|---|---|
+| 1 `prov_principals` not enforced | `api._principal_check` + `auth.IntegrationContext.principal_allowed`: every principal the tree's ACLs grant (after param substitution) must match a pattern (exact or trailing-`*` glob), on `POST /spaces` **and** `PATCH /spaces/{uid}/config`; `system_admin` is never grantable (SPEC §3.1). 403 `principal_not_allowed`. |
+| 2 `prov_roots` bypassed by omitting `parent_uid` | `api._scope_check`: the parent checked is `parent_uid or core.root_uid()` — SPEC §6.1 "defaults to the integration's scoped root (must be within prov_roots)". With `prov_roots` set and no `parent_uid`, the default root must itself be listed, else 403 `root_not_allowed`. |
+| 3 string scope was a substring test | `auth._named_scope_allows`: a single-string `prov_actions`/`prov_resources` is one exact name; a non-list/non-string claim admits nothing. |
+| 4 wrong-typed blueprint parts were a 500 | `blueprint._shape_errors` + list/str checks in `validate` (reported before anything assumes shapes); `api._listed_dicts` keeps the scope check from tripping first. 422 `invalid_blueprint`. |
+| 5 `mode` unvalidated | `ApplySpaceBody.mode: Literal["create","reconcile","enforce"]` → 422. |
+| 6 PgStore never maintained `ref_count` | `PgStore.persist` upserts each `result.resources` row into `provisioned_resource`, `+1` only when the space row was newly inserted (`xmax = 0`), as `InMemoryStore` does. |
+| 7 one failed statement poisoned PgStore | `PgStore._tx()`: every operation runs under one lock and commits, or rolls back on any error; a closed connection is reopened. |
+| 8 (gap) root not addressable by a node token | `blueprint.node_addresses` includes `.` and `/`, which the engine already registers for the root. |
+| 9 TypeError for a signed non-numeric `exp` | `jwt_verify.verify_bridge_token` maps `TypeError`/`ValueError` to `TokenError`. |
+| gap: NUL / lone surrogate strings → 500 | `api._StorableBody` refuses them anywhere in the body (422); app-level `RequestValidationError` handler (`app._safe_validation_errors`) drops the echoed `input` so a 422 can always render. |
+
+Tests: every strict xfail in `tests/test_fuzz_found_bugs.py` and `tests/test_pgstore.py`
+is now a normal passing test; the matching tolerances in `tests/test_fuzz.py` were
+removed (the token fuzz now includes `[1]`/`{"a":1}` exps, the reference fuzz includes
+`.`/`/`). New exact-boundary tests in `tests/test_hardening_units.py`. Mutants
+P25–P35 added for the fixes.
+
+**Results after the fixes.** Offline: 179 passed, 6 skipped (`test_pgstore.py`;
+the default `provisioning` database does not exist on the dev Postgres). Against
+the dev Postgres :5434 (now up) in a throwaway database `prov_fixverify_<hex>`
+created for this run and dropped after (no tenant schema left behind): **185
+passed, 0 skipped**. Fuzz at FUZZ_ITERATIONS=1000, seeds 20261230/7/8/9: green.
+Mutation harness (with that database): **35/35 killed**. No LDAP/Redis/core-backed
+suites exist in this repo (everything else is fakes).
+
+## Decisions needed
+
+- **An absent/empty `prov_principals` claim.** Implemented: no ceiling beyond the
+  always-refused `system_admin` (what every existing token and test assumed). SPEC
+  §3.1 gives `prov_tenants`/`prov_actions`/`prov_resources` an explicit `"*"` default
+  but none for `prov_principals`, so fail-closed (empty = may grant nothing) is also
+  a reading. Options: (a) keep as is; (b) empty = no grants, requiring every issuer
+  to stamp the claim. **Recommendation: (b)** once the issuer is known to stamp it —
+  no issuer for these claims exists in this workspace yet, so (b) now would break
+  every token in the wild.
+- Which other roles besides `system_admin` are reserved (e.g. `tenant_admin`,
+  `erasure_admins`)? SPEC names only `system_admin`; only that one is refused.
+
+## Still open
+
+- `ref_count` is never decremented (soft-deleting a space keeps its resources
+  "in use"; `force=true` is the way out) — same as `InMemoryStore`; SPEC does not say.
+- Unknown `parent_uid` / any core error during apply is still an unmapped 500 (needs a live core).
+- `schema_name` collisions (`Acme-1`/`acme_1`, 63-byte truncation); `::ffff:` mapped
+  IPv4 vs `aip`; `exp` = 2**63 tokens; `GET /spaces` listing and `PATCH /spaces/{uid}`
+  — unchanged, as listed above.
+- A NUL in a *query* parameter (`?tenant=`) still reaches psycopg as a 500 (no
+  longer poisons the connection).
+
+## Deploy notes
+
+- `prov_principals` is now enforced: a token whose claim is set but does not cover
+  every principal its blueprints grant now gets 403 `principal_not_allowed` (also on
+  `PATCH .../config`). Any blueprint granting `role:system_admin` is refused.
+- A token with `prov_roots` set that omitted `parent_uid` used to create at the tenant
+  root; it now gets 403 `root_not_allowed` unless `root` is listed in `prov_roots`.
+- A single-string `prov_actions`/`prov_resources` claim is now an exact name.
+- `mode` other than create/reconcile/enforce is now 422.
+- Check the integration registry / token issuer's `prov_principals`, `prov_roots`,
+  `prov_actions`, `prov_resources` values before deploying. No env key changed.
